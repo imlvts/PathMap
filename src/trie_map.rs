@@ -45,37 +45,48 @@ impl<V: Clone + Send + Sync + Unpin, A: Allocator> Clone for PathMap<V, A> {
 
 impl<V: Clone + Send + Sync + Unpin + core::fmt::Debug, A: Allocator> core::fmt::Debug for PathMap<V, A> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        use crate::utils::debug::{render_debug_path, PathRenderMode};
         const MAX_DEBUG_PATHS: usize = 100;
 
-        let mut rz = self.read_zipper();
-
-        //Try first assuming the paths are all ascii
-        let mut contains_all_ascii = true;
-        let mut dbg_map = f.debug_map();
-        let mut path_cnt = 0;
-        while rz.to_next_val() && path_cnt < MAX_DEBUG_PATHS  {
-            if let Some(key) = crate::utils::debug::render_debug_path(rz.path(), crate::utils::debug::PathRenderMode::RequireAscii) {
-                dbg_map.entry(&key, rz.val().unwrap());
+        //Calls `func` with each of the first `MAX_DEBUG_PATHS` values in the map, beginning with the
+        // root value, which `to_next_val` never visits.  Stops early if `func` returns `false`
+        let visit_vals = |func: &mut dyn FnMut(&[u8], &V) -> bool| {
+            let mut rz = self.read_zipper();
+            let mut path_cnt = 0;
+            let mut at_val = rz.val().is_some() || rz.to_next_val();
+            while at_val && path_cnt < MAX_DEBUG_PATHS {
+                if !func(rz.path(), rz.val().unwrap()) {
+                    return
+                }
                 path_cnt += 1;
-            } else {
-                contains_all_ascii = false;
-                break;
+                at_val = rz.to_next_val();
             }
-        }
-        if contains_all_ascii {
-            return dbg_map.finish()
-        }
+        };
 
-        //If that failed, render them again with non-ascii paths
-        rz.reset();
-        let mut dbg_struct = f.debug_struct("PathMap");
-        let mut path_cnt = 0;
-        while rz.to_next_val() && path_cnt < MAX_DEBUG_PATHS  {
-            let key = crate::utils::debug::render_debug_path(rz.path(), crate::utils::debug::PathRenderMode::ByteList).unwrap();
-            dbg_struct.field(&key, rz.val().unwrap());
-            path_cnt += 1;
+        //Decide how to render the paths before writing anything, so nothing needs to be taken back
+        let mut contains_all_ascii = true;
+        visit_vals(&mut |path, _val| {
+            contains_all_ascii = render_debug_path(path, PathRenderMode::RequireAscii).is_some();
+            contains_all_ascii
+        });
+
+        if contains_all_ascii {
+            let mut dbg_map = f.debug_map();
+            visit_vals(&mut |path, val| {
+                let key = render_debug_path(path, PathRenderMode::RequireAscii).unwrap();
+                dbg_map.entry(&key, val);
+                true
+            });
+            dbg_map.finish()
+        } else {
+            let mut dbg_struct = f.debug_struct("PathMap");
+            visit_vals(&mut |path, val| {
+                let key = render_debug_path(path, PathRenderMode::ByteList).unwrap();
+                dbg_struct.field(&key, val);
+                true
+            });
+            dbg_struct.finish()
         }
-        dbg_struct.finish()
     }
 }
 
@@ -1620,6 +1631,31 @@ mod tests {
 
         assert_eq!(a.join(&b).val_at([1u8, 0, 0, 0]), Some(&1));
         assert_eq!(b.join(&a).val_at([1u8, 0, 0, 0]), Some(&1));
+    }
+
+    /// The `Debug` output lists the root value along with the other values
+    #[test]
+    fn map_debug_shows_root_value() {
+        let mut map = PathMap::<u64>::new();
+        assert_eq!(format!("{map:?}"), "{}");
+        map.set_val_at([], 7);
+        assert_eq!(format!("{map:?}"), r#"{"": 7}"#);
+        map.set_val_at(b"x", 8);
+        assert_eq!(format!("{map:?}"), r#"{"": 7, "x": 8}"#);
+
+        //The same when a path isn't valid UTF-8 and the paths are rendered as byte lists
+        map.set_val_at([255u8], 9);
+        assert_eq!(format!("{map:?}"), "PathMap { []: 7, [120]: 8, [255]: 9 }");
+    }
+
+    /// When a path that isn't valid UTF-8 comes after paths that are, nothing from the attempt
+    /// to render the paths as strings is left in the output
+    #[test]
+    fn map_debug_non_utf8_path_after_ascii_paths() {
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at(b"x", 8);
+        map.set_val_at([255u8], 9);
+        assert_eq!(format!("{map:?}"), "PathMap { [120]: 8, [255]: 9 }");
     }
 }
 
