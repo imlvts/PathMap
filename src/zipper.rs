@@ -1877,7 +1877,10 @@ pub struct ReadZipperOwned<V: Clone + Send + Sync + 'static, A: Allocator + 'sta
 impl<V: 'static + Clone + Send + Sync + Unpin, A: Allocator> Clone for ReadZipperOwned<V, A> {
     fn clone(&self) -> Self {
         let new_map = (**self.map).clone();
-        Self::new_with_map(new_map, self.root_prefix_path())
+        let mut new_zipper = Self::new_with_map(new_map, self.root_prefix_path());
+        //The clone starts at the root; put it at the same focus as `self`, like every other zipper's `clone`
+        new_zipper.descend_to(self.path());
+        new_zipper
     }
 }
 
@@ -7517,5 +7520,30 @@ mod tests {
         }
         check_val_at(map.read_zipper_at_path(b"a"));
         check_val_at(map.into_read_zipper(b"a"));
+    }
+
+    /// The clone of a [ReadZipperOwned] is at the original's focus, not back at the root
+    #[test]
+    fn read_zipper_owned_clone_keeps_focus() {
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at([1, 2], 7);
+        map.set_val_at([1, 2, 3], 8);
+
+        let mut rz = map.clone().into_read_zipper([1]);
+        rz.descend_to([2]);
+        let mut clone = rz.clone();
+        assert_eq!(clone.path(), &[2]);
+        assert_eq!(clone.origin_path(), &[1, 2]);
+        assert_eq!(clone.val(), Some(&7));
+        assert_eq!(clone.child_mask(), rz.child_mask());
+        assert!(clone.ascend_byte());
+        assert_eq!(clone.path(), &[]);
+        assert!(!clone.ascend_byte());
+
+        //A focus on a path that doesn't exist is kept too
+        rz.descend_to([9, 9]);
+        let clone = rz.clone();
+        assert_eq!(clone.path(), &[2, 9, 9]);
+        assert!(!clone.path_exists());
     }
 }

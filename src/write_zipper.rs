@@ -839,7 +839,10 @@ pub struct WriteZipperOwned<V: Clone + Send + Sync + 'static, A: Allocator + 'st
 impl<V: 'static + Clone + Send + Sync + Unpin, A: Allocator> Clone for WriteZipperOwned<V, A> {
     fn clone(&self) -> Self {
         let new_map = (**self.map).clone();
-        Self::new_with_map(new_map, self.root_prefix_path())
+        let mut new_zipper = Self::new_with_map(new_map, self.root_prefix_path());
+        //The clone starts at the root; put it at the same focus as `self`, like every other zipper's `clone`
+        new_zipper.descend_to(self.path());
+        new_zipper
     }
 }
 
@@ -8608,5 +8611,32 @@ mod tests {
         assert!(!changed);
         assert_eq!(map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![1], 1), (vec![2], 2)]);
     }
-}
 
+    /// The clone of a [WriteZipperOwned] is at the original's focus, not back at the root
+    #[test]
+    fn write_zipper_owned_clone_keeps_focus() {
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at([1, 2], 7);
+        map.set_val_at([1, 2, 3], 8);
+
+        let mut wz = map.clone().into_write_zipper([1]);
+        wz.descend_to([2]);
+        let mut clone = wz.clone();
+        assert_eq!(clone.path(), &[2]);
+        assert_eq!(clone.origin_path(), &[1, 2]);
+        assert_eq!(clone.val(), Some(&7));
+        assert_eq!(clone.child_mask(), wz.child_mask());
+
+        //The clone writes to its own map, at the focus it was cloned at
+        clone.set_val(9);
+        assert_eq!(wz.val(), Some(&7));
+        assert_eq!(clone.into_map().get_val_at([1, 2]), Some(&9));
+
+        //A focus on a path that doesn't exist is kept too, and cloning doesn't create the path
+        wz.descend_to([9, 9]);
+        let clone = wz.clone();
+        assert_eq!(clone.path(), &[2, 9, 9]);
+        assert!(!clone.path_exists());
+        assert_eq!(clone.into_map().val_count(), 2);
+    }
+}
