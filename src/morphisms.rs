@@ -305,8 +305,8 @@ impl SplitCata {
                 return match val {
                     Some(val) => map_f(val, path),
                     None => {
-                        // This degenerate case can only occur at the root
-                        debug_assert_eq!(path.len(), 0);
+                        // A location with no children and no value.  That is the root of an empty trie, or
+                        // the end of a dangling path anywhere below it
                         alg_f(mask, children, path)
                     }
                 }
@@ -345,8 +345,8 @@ impl SplitCataJumping {
                 match val {
                     Some(val) => map_f(val, path),
                     None => {
-                        // This degenerate case can only occur at the root
-                        debug_assert_eq!(path.len(), 0);
+                        // A location with no children and no value.  That is the root of an empty trie, or
+                        // the end of a dangling path anywhere below it
                         alg_f(mask, children, path)
                     }
                 }
@@ -2284,5 +2284,36 @@ mod tests {
         assert_eq!(paths, vec![(vec![], 1), (vec![6, 3], 8), (vec![7], 2)]);
         assert!(!map.path_exists_at(&[4u8]));
         assert!(!map.path_exists_at(&[5u8]));
+    }
+
+    /// The end of a dangling path has no children and no value, like the root of an empty trie.
+    /// The `SplitCata` shims hand it to `alg_f`, wherever it is
+    #[allow(deprecated)]
+    #[test]
+    fn split_cata_dangling_leaf() {
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at([1u8], 7);
+        map.set_val_at([3u8, 3, 3], 5);
+        map.create_path([2u8]);
+        map.create_path([3u8, 3, 4, 4]);
+
+        //Sums the values, and counts the leaves that hold none
+        let dangling_leaves = core::cell::Cell::new(0);
+        let alg_f = |_mask: &ByteMask, children: &mut [u64], _path: &[u8]| {
+            if children.len() == 0 {
+                dangling_leaves.set(dangling_leaves.get() + 1);
+            }
+            children.iter().sum()
+        };
+        let sum: u64 = map.read_zipper().into_cata_side_effect(SplitCata::new(
+            |v: &u64, _path| *v, |v: &u64, w: u64, _path| w + *v, alg_f));
+        assert_eq!(sum, 12);
+        assert_eq!(dangling_leaves.get(), 2);
+
+        dangling_leaves.set(0);
+        let sum: u64 = map.read_zipper().into_cata_jumping_side_effect(SplitCataJumping::new(
+            |v: &u64, _path| *v, |v: &u64, w: u64, _path| w + *v, alg_f, |_sub_path, w: u64, _path| w));
+        assert_eq!(sum, 12);
+        assert_eq!(dangling_leaves.get(), 2);
     }
 }
