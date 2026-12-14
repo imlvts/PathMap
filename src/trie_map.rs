@@ -722,22 +722,24 @@ fn result_into_map<V: Clone + Send + Sync + Unpin, A: Allocator>(result: Algebra
 
 impl<V: Clone + Lattice + Send + Sync + Unpin, A: Allocator> Lattice for PathMap<V, A> {
     fn pjoin(&self, other: &Self) -> AlgebraicResult<Self> {
-        let joined_node = self.root().pjoin(&other.root());
-        let joined_root_val = self.root_val().pjoin(&other.root_val());
+        let joined_node = self.root().pjoin(&other.root()).flatten();
+        let joined_root_val = self.root_val().pjoin(&other.root_val()).flatten();
+        //The closures answer `None` for a map without a root node or a root value, which is how `merge`
+        // finds the maps that a `None` result for one of the two leaves unchanged
         joined_node.merge(joined_root_val, |which_arg| {
             match which_arg {
-                0 => Some(self.root().cloned()),
-                1 => Some(other.root().cloned()),
+                0 => self.root().cloned(),
+                1 => other.root().cloned(),
                 _ => unreachable!()
             }
         }, |which_arg| {
             match which_arg {
-                0 => Some(self.root_val().cloned()),
-                1 => Some(other.root_val().cloned()),
+                0 => self.root_val().cloned(),
+                1 => other.root_val().cloned(),
                 _ => unreachable!()
             }
         }, |root_node, root_val| {
-            AlgebraicResult::Element(Self::new_with_root_in(root_node.flatten(), root_val.flatten(), self.alloc.clone()))
+            AlgebraicResult::Element(Self::new_with_root_in(root_node, root_val, self.alloc.clone()))
         })
     }
     fn join_into(&mut self, other: Self) -> AlgebraicStatus {
@@ -762,44 +764,48 @@ impl<V: Clone + Lattice + Send + Sync + Unpin, A: Allocator> Lattice for PathMap
         root_node_status.merge(root_val_status, true, true)
     }
     fn pmeet(&self, other: &Self) -> AlgebraicResult<Self> {
-        let meet_node = self.root().pmeet(&other.root());
-        let meet_root_val = self.root_val().pmeet(&other.root_val());
+        let meet_node = self.root().pmeet(&other.root()).flatten();
+        let meet_root_val = self.root_val().pmeet(&other.root_val()).flatten();
+        //The closures answer `None` for a map without a root node or a root value, which is how `merge`
+        // finds the maps that a `None` result for one of the two leaves unchanged
         meet_node.merge(meet_root_val, |which_arg| {
             match which_arg {
-                0 => Some(self.root().cloned()),
-                1 => Some(other.root().cloned()),
+                0 => self.root().cloned(),
+                1 => other.root().cloned(),
                 _ => unreachable!()
             }
         }, |which_arg| {
             match which_arg {
-                0 => Some(self.root_val().cloned()),
-                1 => Some(other.root_val().cloned()),
+                0 => self.root_val().cloned(),
+                1 => other.root_val().cloned(),
                 _ => unreachable!()
             }
         }, |root_node, root_val| {
-            AlgebraicResult::Element(Self::new_with_root_in(root_node.flatten(), root_val.flatten(), self.alloc.clone()))
+            AlgebraicResult::Element(Self::new_with_root_in(root_node, root_val, self.alloc.clone()))
         })
     }
 }
 
 impl<V: Clone + Send + Sync + Unpin + DistributiveLattice, A: Allocator> DistributiveLattice for PathMap<V, A> {
     fn psubtract(&self, other: &Self) -> AlgebraicResult<Self> {
-        let subtract_node = self.root().psubtract(&other.root());
-        let subtract_root_val = self.root_val().psubtract(&other.root_val());
+        let subtract_node = self.root().psubtract(&other.root()).flatten();
+        let subtract_root_val = self.root_val().psubtract(&other.root_val()).flatten();
+        //The closures answer `None` for a map without a root node or a root value, which is how `merge`
+        // finds the maps that a `None` result for one of the two leaves unchanged
         subtract_node.merge(subtract_root_val, |which_arg| {
             match which_arg {
-                0 => Some(self.root().cloned()),
-                1 => Some(other.root().cloned()),
+                0 => self.root().cloned(),
+                1 => other.root().cloned(),
                 _ => unreachable!()
             }
         }, |which_arg| {
             match which_arg {
-                0 => Some(self.root_val().cloned()),
-                1 => Some(other.root_val().cloned()),
+                0 => self.root_val().cloned(),
+                1 => other.root_val().cloned(),
                 _ => unreachable!()
             }
         }, |root_node, root_val| {
-            AlgebraicResult::Element(Self::new_with_root_in(root_node.flatten(), root_val.flatten(), self.alloc.clone()))
+            AlgebraicResult::Element(Self::new_with_root_in(root_node, root_val, self.alloc.clone()))
         })
     }
 }
@@ -1272,15 +1278,17 @@ mod tests {
         let meet_result = map_a.pmeet(&map_b);
         assert!(meet_result.is_none());
 
+        //The meet is map_c: the same trie, and no root val
         let meet_result = map_a.pmeet(&map_c);
-        assert!(meet_result.is_element());
+        assert_eq!(meet_result.identity_mask(), Some(COUNTER_IDENT));
         let meet = meet_result.unwrap([&map_a, &map_c]);
         assert_eq!(meet.val_at([]), None);
         assert_eq!(meet.val_at("AA"), Some(&()));
         assert_eq!(meet.val_at("BB"), None);
 
+        //The meet is map_d: the root val, and no trie
         let meet_result = map_a.pmeet(&map_d);
-        assert!(meet_result.is_element());
+        assert_eq!(meet_result.identity_mask(), Some(COUNTER_IDENT));
         let meet = meet_result.unwrap([&map_a, &map_d]);
         assert_eq!(meet.val_at([]), Some(&()));
         assert_eq!(meet.val_at("AA"), None);
@@ -1620,6 +1628,75 @@ mod tests {
 
         assert_eq!(a.join(&b).val_at([1u8, 0, 0, 0]), Some(&1));
         assert_eq!(b.join(&a).val_at([1u8, 0, 0, 0]), Some(&1));
+    }
+
+    /// `pjoin`, `pmeet` and `psubtract` report an identity when the result is one of the arguments,
+    /// also for maps without a root value, which is nearly every map
+    #[test]
+    fn map_lattice_ops_report_identity_without_root_val() {
+        let mut a = PathMap::<u64>::new();
+        a.set_val_at([1u8], 5);
+        let mut superset = a.clone();
+        superset.set_val_at([2u8], 6);
+        let empty = PathMap::<u64>::new();
+
+        assert_eq!(a.pjoin(&a).identity_mask(), Some(SELF_IDENT | COUNTER_IDENT));
+        assert_eq!(a.pjoin(&empty).identity_mask(), Some(SELF_IDENT));
+        assert_eq!(empty.pjoin(&a).identity_mask(), Some(COUNTER_IDENT));
+        assert_eq!(superset.pjoin(&a).identity_mask(), Some(SELF_IDENT));
+        assert_eq!(a.pjoin(&superset).identity_mask(), Some(COUNTER_IDENT));
+        assert!(empty.pjoin(&empty).is_none());
+
+        assert_eq!(a.pmeet(&a).identity_mask(), Some(SELF_IDENT | COUNTER_IDENT));
+        assert_eq!(a.pmeet(&superset).identity_mask(), Some(SELF_IDENT));
+        assert!(a.pmeet(&empty).is_none());
+        assert!(empty.pmeet(&a).is_none());
+
+        assert_eq!(a.psubtract(&empty).identity_mask(), Some(SELF_IDENT));
+        assert!(a.psubtract(&a).is_none());
+        assert!(a.psubtract(&superset).is_none());
+
+        //`join_all` is built on `pjoin`
+        assert_eq!(PathMap::join_all([Box::new(a.clone()), Box::new(empty.clone())]).identity_mask(), Some(SELF_IDENT));
+        assert_eq!(PathMap::join_all([Box::new(empty.clone()), Box::new(a.clone())]).identity_mask(), Some(COUNTER_IDENT));
+        assert!(PathMap::join_all([Box::new(a.clone()), Box::new(a.clone())]).is_identity());
+    }
+
+    /// A root value in only one of the maps takes part in the result of `pjoin`, `pmeet` and `psubtract`
+    #[test]
+    fn map_lattice_ops_with_root_val_in_one_map() {
+        let mut plain = PathMap::<u64>::new();
+        plain.set_val_at([1u8], 5);
+        let mut rooted = plain.clone();
+        rooted.set_val_at([], 9);
+
+        //join: the map with the root value is the result
+        assert_eq!(plain.pjoin(&rooted).identity_mask(), Some(COUNTER_IDENT));
+        assert_eq!(rooted.pjoin(&plain).identity_mask(), Some(SELF_IDENT));
+
+        //meet: the map without it is
+        assert_eq!(plain.pmeet(&rooted).identity_mask(), Some(SELF_IDENT));
+        assert_eq!(rooted.pmeet(&plain).identity_mask(), Some(COUNTER_IDENT));
+
+        //subtract: only the root value is left, or nothing
+        let difference = rooted.psubtract(&plain);
+        assert!(difference.is_element());
+        let difference = difference.unwrap([&rooted, &plain]);
+        assert_eq!(difference.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![], 9)]);
+        assert!(plain.psubtract(&rooted).is_none());
+
+        //A map holding only the root value, against one holding only a trie
+        let mut root_only = PathMap::<u64>::new();
+        root_only.set_val_at([], 9);
+        assert!(plain.pmeet(&root_only).is_none());
+        assert!(root_only.pmeet(&plain).is_none());
+        let met = rooted.pmeet(&root_only).unwrap([&rooted, &root_only]);
+        assert_eq!(met.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![], 9)]);
+        assert_eq!(plain.psubtract(&root_only).identity_mask(), Some(SELF_IDENT));
+        assert_eq!(root_only.psubtract(&plain).identity_mask(), Some(SELF_IDENT));
+        let joined = plain.pjoin(&root_only);
+        assert!(joined.is_element());
+        assert_eq!(joined.unwrap([&plain, &root_only]).val_count(), 2);
     }
 }
 
