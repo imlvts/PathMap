@@ -209,7 +209,10 @@ impl<'trie, Z, V: 'trie + Clone + Send + Sync + Unpin, A: Allocator + 'trie> Zip
     fn read_zipper_at_borrowed_path<'a, 'path>(&'a self, path: &'path[u8]) -> Result<ReadZipperTracked<'a, 'path, V, A>, Conflict> where 'trie: 'a {
         let zipper_tracker = Some(ZipperTracker::<TrackingRead>::new(self.tracker_paths().clone(), path)?);
         self.with_inner_core_z(|z| {
-            let (root_node, root_val) = z.splitting_borrow_focus();
+            let Some((root_node, root_val)) = z.splitting_borrow_focus() else {
+                //The head's root doesn't exist, so there is nothing below it for the zipper to read
+                return Ok(ReadZipperTracked::new_isolated_below_missing_root_in(path, z.alloc.clone(), zipper_tracker))
+            };
 
             //SAFETY: I am effectively taking items bound by `z`'s lifetime and lifting them up to the `'trie`
             // lifetime.  We need to do this because the ZipperHead internally uses a WriteZipper, which must
@@ -223,19 +226,22 @@ impl<'trie, Z, V: 'trie + Clone + Send + Sync + Unpin, A: Allocator + 'trie> Zip
     }
     unsafe fn read_zipper_at_borrowed_path_unchecked<'a, 'path>(&'a self, path: &'path[u8]) -> ReadZipperTracked<'a, 'path, V, A> where 'trie: 'a {
         self.with_inner_core_z(|z| {
-            let (root_node, root_val) = z.splitting_borrow_focus();
-
-            //SAFETY: The user is asserting that the paths won't conflict.
-            // See identical code in `read_zipper_at_borrowed_path` for more discussion
-            let root_node: &'trie TrieNodeODRc<V, A> = unsafe{ core::mem::transmute(root_node) };
-            let root_val: Option<&'trie V> = root_val.map(|v| unsafe{ &*v.as_ptr() } );
-
             #[cfg(debug_assertions)]
             let zipper_tracker = Some(ZipperTracker::<TrackingRead>::new(self.tracker_paths().clone(), path)
                 .unwrap_or_else(|conflict| panic!("Fatal error. ReadZipper at {path:?} {conflict}")));
 
             #[cfg(not(debug_assertions))]
             let zipper_tracker = None;
+
+            let Some((root_node, root_val)) = z.splitting_borrow_focus() else {
+                //The head's root doesn't exist, so there is nothing below it for the zipper to read
+                return ReadZipperTracked::new_isolated_below_missing_root_in(path, z.alloc.clone(), zipper_tracker)
+            };
+
+            //SAFETY: The user is asserting that the paths won't conflict.
+            // See identical code in `read_zipper_at_borrowed_path` for more discussion
+            let root_node: &'trie TrieNodeODRc<V, A> = unsafe{ core::mem::transmute(root_node) };
+            let root_val: Option<&'trie V> = root_val.map(|v| unsafe{ &*v.as_ptr() } );
 
             ReadZipperTracked::new_isolated_in(root_node, path, root_val, z.alloc.clone(), zipper_tracker)
         })
@@ -244,7 +250,10 @@ impl<'trie, Z, V: 'trie + Clone + Send + Sync + Unpin, A: Allocator + 'trie> Zip
         let path = path.as_ref();
         let zipper_tracker = ZipperTracker::<TrackingRead>::new(self.tracker_paths().clone(), path)?;
         self.with_inner_core_z(|z| {
-            let (root_node, root_val) = z.splitting_borrow_focus();
+            let Some((root_node, root_val)) = z.splitting_borrow_focus() else {
+                //The head's root doesn't exist, so there is nothing below it for the zipper to read
+                return Ok(ReadZipperTracked::new_isolated_below_missing_root_cloned_path_in(path, z.alloc.clone(), Some(zipper_tracker)))
+            };
 
             //SAFETY: See identical code in `read_zipper_at_borrowed_path` for more discussion
             let root_node: &'trie TrieNodeODRc<V, A> = unsafe{ core::mem::transmute(root_node) };
@@ -257,19 +266,22 @@ impl<'trie, Z, V: 'trie + Clone + Send + Sync + Unpin, A: Allocator + 'trie> Zip
     unsafe fn read_zipper_at_path_unchecked<'a, K: AsRef<[u8]>>(&'a self, path: K) -> ReadZipperTracked<'a, 'static, V, A> where 'trie: 'a {
         let path = path.as_ref();
         self.with_inner_core_z(|z| {
-            let (root_node, root_val) = z.splitting_borrow_focus();
-
-            //SAFETY: The user is asserting that the paths won't conflict.
-            // See identical code in `read_zipper_at_borrowed_path` for more discussion
-            let root_node: &'trie TrieNodeODRc<V, A> = unsafe{ core::mem::transmute(root_node) };
-            let root_val: Option<&'trie V> = root_val.map(|v| unsafe{ &*v.as_ptr() } );
-
             #[cfg(debug_assertions)]
             let zipper_tracker = Some(ZipperTracker::<TrackingRead>::new(self.tracker_paths().clone(), path)
                 .unwrap_or_else(|conflict| panic!("Fatal error. ReadZipper at {path:?} {conflict}")));
 
             #[cfg(not(debug_assertions))]
             let zipper_tracker = None;
+
+            let Some((root_node, root_val)) = z.splitting_borrow_focus() else {
+                //The head's root doesn't exist, so there is nothing below it for the zipper to read
+                return ReadZipperTracked::new_isolated_below_missing_root_cloned_path_in(path, z.alloc.clone(), zipper_tracker)
+            };
+
+            //SAFETY: The user is asserting that the paths won't conflict.
+            // See identical code in `read_zipper_at_borrowed_path` for more discussion
+            let root_node: &'trie TrieNodeODRc<V, A> = unsafe{ core::mem::transmute(root_node) };
+            let root_val: Option<&'trie V> = root_val.map(|v| unsafe{ &*v.as_ptr() } );
 
             ReadZipperTracked::new_isolated_cloned_path_in(root_node, path, root_val, z.alloc.clone(), zipper_tracker)
         })
@@ -1829,5 +1841,101 @@ mod tests {
             assert_eq!(map.get(&[0u8]), Some(&1), "prep {i}");
             assert_eq!(map.val_count(), 2, "prep {i}");
         }
+    }
+
+    /// Opening a read zipper from a head whose own root path doesn't exist creates nothing in the
+    /// trie, whichever method opens it and wherever below the head the zipper is rooted
+    #[test]
+    fn read_zipper_at_missing_head_root_creates_nothing() {
+        fn check_reader<'a, Z: ZipperMoving + ZipperValues<u64> + ZipperIteration>(mut z: Z, path: &[u8]) {
+            assert_eq!(z.path_exists(), path.is_empty()); //A zipper's own root always exists
+            assert_eq!(z.val(), None);
+            assert_eq!(z.child_count(), 0);
+            assert_eq!(z.child_mask(), ByteMask::EMPTY);
+            assert_eq!(z.descend_to_existing(b"x"), 0);
+            assert!(!z.to_next_val());
+            assert!(!z.ascend_byte());
+        }
+        fn open_readers<'trie, ZH: ZipperCreation<'trie, u64>>(zh: &ZH) {
+            for path in [&b""[..], b"a", b"abc"] {
+                check_reader(zh.read_zipper_at_path(path).unwrap(), path);
+                check_reader(zh.read_zipper_at_borrowed_path(path).unwrap(), path);
+                check_reader(unsafe{ zh.read_zipper_at_path_unchecked(path) }, path);
+                check_reader(unsafe{ zh.read_zipper_at_borrowed_path_unchecked(path) }, path);
+            }
+        }
+        fn paths(map: &PathMap<u64>) -> Vec<Vec<u8>> {
+            let mut rz = map.read_zipper();
+            let mut paths = vec![];
+            while rz.to_next_step() {
+                paths.push(rz.path().to_vec());
+            }
+            paths
+        }
+
+        //A head that owns an empty map, at a path below the map's root
+        let zh = PathMap::<u64>::new().into_zipper_head(b"head");
+        open_readers(&zh);
+        assert_eq!(paths(&zh.into_map()), Vec::<Vec<u8>>::new());
+
+        //The same in a map that holds other paths, one of them a prefix of the head's path
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at(b"he", 1);
+        map.set_val_at(b"other", 2);
+        let before = paths(&map);
+        let zh = map.into_zipper_head(b"head");
+        open_readers(&zh);
+        let mut map = zh.into_map();
+        assert_eq!(paths(&map), before);
+
+        //A head made from a write zipper that was moved to a path that doesn't exist
+        let mut wz = map.write_zipper();
+        wz.descend_to(b"head");
+        let zh = wz.zipper_head();
+        open_readers(&zh);
+        drop(zh);
+        drop(wz);
+        assert_eq!(paths(&map), before);
+
+        //And from a write zipper rooted at one
+        let mut wz = map.write_zipper_at_path(b"other-head");
+        let zh = wz.zipper_head();
+        open_readers(&zh);
+        drop(zh);
+        drop(wz);
+        assert_eq!(paths(&map), before);
+    }
+
+    /// A read zipper opened while the head's root doesn't exist stays valid, and keeps seeing
+    /// nothing at its own path, when a write zipper creates the head's root afterwards
+    #[test]
+    fn read_zipper_at_missing_head_root_then_writer() {
+        let zh = PathMap::<u64>::new().into_zipper_head(b"head");
+        let mut early_reader = zh.read_zipper_at_path(b"read").unwrap();
+
+        let mut wz = zh.write_zipper_at_exclusive_path(b"write").unwrap();
+        wz.set_val(1);
+        wz.descend_to(b"-more");
+        wz.set_val(2);
+        drop(wz);
+
+        //Zippers opened now go through the root the writer made
+        let mut late_reader = zh.read_zipper_at_path(b"").unwrap();
+        assert_eq!(late_reader.val_at(b"write"), Some(&1));
+        assert_eq!(late_reader.val_at(b"write-more"), Some(&2));
+        assert_eq!(late_reader.val_count(), 2);
+        assert!(!late_reader.descend_to_check(b"read"));
+        let other_reader = zh.read_zipper_at_path(b"write-more").unwrap();
+        assert_eq!(other_reader.val(), Some(&2));
+
+        //Nothing could be written at the early reader's path while it was open
+        assert!(zh.write_zipper_at_exclusive_path(b"read-below").is_err());
+        assert!(!early_reader.path_exists());
+        assert_eq!(early_reader.child_count(), 0);
+        assert!(!early_reader.to_next_val());
+
+        drop((early_reader, late_reader, other_reader));
+        let map = zh.into_map();
+        assert_eq!(map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(b"headwrite".to_vec(), 1), (b"headwrite-more".to_vec(), 2)]);
     }
 }

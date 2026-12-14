@@ -1371,16 +1371,22 @@ impl <'a, 'path, V: Clone + Send + Sync + Unpin, A: Allocator + 'a> WriteZipperC
     ///
     /// This is called for the ZipperHead's root, the first time a ReadZipper is created in a ZipperHead,
     /// to isolate the part of the trie that is below the ZipperHead from the part of the trie above it.
-    pub(crate) fn splitting_borrow_focus(&mut self) -> (*const TrieNodeODRc<V, A>, Option<NonNull<V>>) {
+    ///
+    /// Returns `None` if the focus doesn't exist.  There is no node to borrow then, and splitting would
+    /// make one, which creates the path.
+    pub(crate) fn splitting_borrow_focus(&mut self) -> Option<(*const TrieNodeODRc<V, A>, Option<NonNull<V>>)> {
         let node = match self.try_borrow_focus() {
             Some(root) => root.0,
             None => {
+                if !self.path_exists() {
+                    return None
+                }
                 self.split_at_focus();
                 self.try_borrow_focus().unwrap().0
             },
         };
         let val = self.val();
-        (node, val.map(|v| v.into()))
+        Some((node, val.map(|v| v.into())))
     }
 
     /// Internal method to ensure the focus begins at its own node, splitting the node if necessary

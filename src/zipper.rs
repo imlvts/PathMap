@@ -1657,6 +1657,14 @@ impl<'a, 'path, V: Clone + Send + Sync + Unpin, A: Allocator + 'a> ReadZipperTra
     pub(crate) fn new_isolated_cloned_path_in(root_node: &'a TrieNodeODRc<V, A>, path: &[u8], root_val: Option<&'a V>, alloc: A, tracker: Option<ZipperTracker<TrackingRead>>) -> Self {
         Self { z: ReadZipperCore::new_isolated_cloned_path_in(root_node, path, root_val, alloc), tracker }
     }
+    /// See [ReadZipperCore::new_isolated_below_missing_root_in]
+    pub(crate) fn new_isolated_below_missing_root_in(path: &'path [u8], alloc: A, tracker: Option<ZipperTracker<TrackingRead>>) -> Self {
+        Self { z: ReadZipperCore::new_isolated_below_missing_root_in(path, alloc), tracker }
+    }
+    /// See [ReadZipperCore::new_isolated_below_missing_root_cloned_path_in]
+    pub(crate) fn new_isolated_below_missing_root_cloned_path_in(path: &[u8], alloc: A, tracker: Option<ZipperTracker<TrackingRead>>) -> Self {
+        Self { z: ReadZipperCore::new_isolated_below_missing_root_cloned_path_in(path, alloc), tracker }
+    }
     /// See [ReadZipperCore::new_with_node_and_cloned_path]
     pub(crate) fn new_with_node_and_cloned_path_in(root_node: &'a TrieNodeODRc<V, A>, owned_root: bool, path: &[u8], root_prefix_len: usize, root_key_start: usize, root_val: Option<&'a V>, alloc: A, tracker: Option<ZipperTracker<TrackingRead>>) -> Self {
         let core = ReadZipperCore::new_with_node_and_cloned_path_in(root_node, owned_root, path, root_prefix_len, root_key_start, root_val, alloc);
@@ -3097,12 +3105,29 @@ pub(crate) mod read_zipper_core {
         }
         /// Same as [Self::new_isolated_in], but with a `'static` path
         pub(crate) fn new_isolated_cloned_path_in(root_node: &'a TrieNodeODRc<V, A>, path: &[u8], root_val: Option<&'a V>, alloc: A) -> ReadZipperCore<'a, 'static, V, A> {
-            let mut new_zipper = ReadZipperCore::<'a, '_, V, A>::new_isolated_in(root_node, path, root_val, alloc);
-            new_zipper.prefix_buf = Vec::with_capacity(EXPECTED_PATH_LEN);
-            new_zipper.prefix_buf.extend(path);
-            new_zipper.origin_path = SliceOrLen::new_owned(path.len());
-            new_zipper.ancestors = Vec::with_capacity(EXPECTED_DEPTH);
-            new_zipper.make_static_path()
+            let new_zipper = ReadZipperCore::<'a, '_, V, A>::new_isolated_in(root_node, path, root_val, alloc);
+            new_zipper.into_cloned_path(path)
+        }
+        /// Same as [Self::new_isolated_in], for a `path` below a root that doesn't exist.  The zipper has
+        /// nothing to read, and owns the empty node it reads that from, so making it leaves the trie alone
+        pub(crate) fn new_isolated_below_missing_root_in(path: &'path [u8], alloc: A) -> Self {
+            //A missing path must retain a nonempty node key so `path_exists` remains false.
+            let root_key_start = path.len().saturating_sub(1);
+            Self::new_with_node_and_path_internal_in(OwnedOrBorrowed::Owned(TrieNodeODRc::new_empty()), path, root_key_start, None, alloc)
+        }
+        /// Same as [Self::new_isolated_below_missing_root_in], but with a `'static` path
+        pub(crate) fn new_isolated_below_missing_root_cloned_path_in(path: &[u8], alloc: A) -> ReadZipperCore<'a, 'static, V, A> {
+            let new_zipper = ReadZipperCore::<'a, '_, V, A>::new_isolated_below_missing_root_in(path, alloc);
+            new_zipper.into_cloned_path(path)
+        }
+        /// Copies `path`, the path the zipper was made with, into the zipper's own buffer, so the zipper
+        /// isn't bound by `'path`
+        fn into_cloned_path(mut self, path: &[u8]) -> ReadZipperCore<'a, 'static, V, A> {
+            self.prefix_buf = Vec::with_capacity(EXPECTED_PATH_LEN);
+            self.prefix_buf.extend(path);
+            self.origin_path = SliceOrLen::new_owned(path.len());
+            self.ancestors = Vec::with_capacity(EXPECTED_DEPTH);
+            self.make_static_path()
         }
 
         /// Makes a version of `self` that has an allocated path buffer and a `'static`` path lifetime
