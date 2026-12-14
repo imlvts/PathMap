@@ -827,7 +827,8 @@ pub fn deserialize_file<V: TrieValue>(file_path : impl AsRef<std::path::Path>, d
                              wz.graft(&node.read_zipper());
                              drop(wz);
 
-                             core::debug_assert!(!path_node.is_empty());
+                             // NOTE: `path_node` is empty when `node` is.  `write_trie` writes the end of a dangling
+                             // path as a branch node without children, and grafting that leaves nothing behind
 
                              deserialized.push(Deserialized::Node(path_node));
 
@@ -866,7 +867,8 @@ pub fn deserialize_file<V: TrieValue>(file_path : impl AsRef<std::path::Path>, d
                              for (byte, &idx) in iter.into_iter().zip(branches) {
                                let Deserialized::Node(node) = deserialized.get(idx as usize).ok_or_else(|| std::io::Error::other("Malformed serialized ByteTrie, child node offset out of bounds"))? else { return Err(std::io::Error::other("Malformed serialized ByteTrie, expected node")); };
 
-                               core::debug_assert!(!node.is_empty());
+                               // NOTE: `node` is empty if the child is the end of a dangling path, or leads only to
+                               // one.  Grafting it adds nothing to the branch node
 
                                wz.descend_to_byte(byte);
                                wz.graft(&node.read_zipper());
@@ -1572,6 +1574,45 @@ mod test {
       }
     });
     map_
+  }
+
+  /// `write_trie` writes the end of a dangling path as a branch node without children.  Reading
+  /// the file back keeps the values and leaves the dangling paths out
+  #[cfg(not(miri))]
+  #[test]
+  fn deserialize_file_with_dangling_paths() {
+    let mut with_value = PathMap::<u64>::new();
+    with_value.set_val_at([1u8], 3);
+    with_value.set_val_at([4u8, 4, 4], 5);
+    with_value.create_path([2u8, 2]);
+    with_value.create_path([4u8, 4, 5, 5]);
+    with_value.create_path([4u8, 4, 4, 6]);
+
+    let mut only_dangling = PathMap::<u64>::new();
+    only_dangling.create_path([2u8, 2]);
+    only_dangling.create_path([2u8, 3]);
+
+    let cases = [
+      ("with_value", with_value, vec![(vec![1u8], 3), (vec![4u8, 4, 4], 5)]),
+      ("only_dangling", only_dangling, vec![]),
+    ];
+    for (name, map, expected) in cases {
+      let dir = std::env::temp_dir().join(format!("pathmap-deserialize-dangling-test-{}-{name}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let serialized = write_trie(name, map.read_zipper(), |v, buf| { buf.extend_from_slice(&v.to_le_bytes()); ValueSlice::Encode(buf) }, &dir).unwrap();
+
+      for file in [&serialized.raw_data_path, &serialized.zeroes_compressed_data_path] {
+        let read_back = deserialize_file(file, |bytes| u64::from_le_bytes(bytes.try_into().unwrap())).unwrap();
+        assert_eq!(read_back.iter().map(|(path, v)| (path, *v)).collect::<Vec<_>>(), expected, "{name}");
+        //No trace of the dangling paths
+        assert_eq!(crate::zipper::Zipper::child_count(&read_back.read_zipper()), expected.len(), "{name}");
+      }
+
+      for file in [&serialized.raw_data_path, &serialized.zeroes_compressed_data_path, &serialized.meta_path] {
+        std::fs::remove_file(file).unwrap();
+      }
+      std::fs::remove_dir(&dir).unwrap();
+    }
   }
 }
 
