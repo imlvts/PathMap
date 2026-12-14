@@ -1028,18 +1028,27 @@ macro_rules! set_lattice {
                 } else {
                     (other, self, true)
                 };
-                for (key, self_val) in $crate::ring::SetLattice::iter(smaller) {
-                    if let Some(other_val) = $crate::ring::SetLattice::get(larger, key) {
+                for (key, smaller_val) in $crate::ring::SetLattice::iter(smaller) {
+                    if let Some(larger_val) = $crate::ring::SetLattice::get(larger, key) {
+                        // A key in both sets.  The loop runs over the smaller set, but the values are always
+                        // met as `self`'s with `other`'s, because the value type's meet may not be symmetric
+                        let (self_val, other_val) = if switch {
+                            (larger_val, smaller_val)
+                        } else {
+                            (smaller_val, larger_val)
+                        };
                         let inner_result = self_val.pmeet(other_val);
                         $crate::ring::set_lattice_update_ident_flags_with_result(
                             &mut result, inner_result, key, self_val, other_val, &mut is_ident, &mut is_counter_ident
                         );
                     } else {
-                        is_ident = false;
+                        // A key in the smaller set only, so the result isn't the smaller set
+                        if switch {
+                            is_counter_ident = false;
+                        } else {
+                            is_ident = false;
+                        }
                     }
-                }
-                if switch {
-                    core::mem::swap(&mut is_ident, &mut is_counter_ident);
                 }
                 $crate::ring::set_lattice_integrate_into_result(result, is_ident, is_counter_ident, self.len(), other.len())
             }
@@ -1751,6 +1760,42 @@ mod tests {
         assert_eq!(meet_result.identity_mask().unwrap(), SELF_IDENT);
         let meet_result = b.pmeet(&meet);
         assert_eq!(meet_result.identity_mask().unwrap(), COUNTER_IDENT);
+    }
+
+    /// The meet of two maps meets the values at a shared key as `self`'s value with `other`'s,
+    /// whichever map is the larger one.  The integers' meet keeps `self`, so it shows the order
+    #[test]
+    fn set_lattice_pmeet_keeps_operand_order() {
+        assert_eq!(1u64.pmeet(&2), AlgebraicResult::Identity(SELF_IDENT));
+
+        let small: HashMap<u8, u64> = [(1, 1)].into();
+        let same_size: HashMap<u8, u64> = [(1, 2)].into();
+        let large: HashMap<u8, u64> = [(1, 2), (2, 0)].into();
+
+        //Equal sizes
+        assert_eq!(small.pmeet(&same_size), AlgebraicResult::Identity(SELF_IDENT));
+        assert_eq!(same_size.pmeet(&small), AlgebraicResult::Identity(SELF_IDENT));
+
+        //`self` smaller
+        assert_eq!(small.pmeet(&large), AlgebraicResult::Identity(SELF_IDENT));
+
+        //`self` larger: the result is `{1: 2}`, with the value from `self`
+        let met = large.pmeet(&small);
+        assert!(met.is_element());
+        assert_eq!(met.unwrap([&large, &small]), [(1, 2)].into());
+
+        //A value type with a symmetric meet gives the same answers as before
+        let a: HashMap<u8, HashSet<u16>> = [(1, [1, 2].into()), (2, [7].into())].into();
+        let b: HashMap<u8, HashSet<u16>> = [(1, [2, 3].into())].into();
+        let expected: HashMap<u8, HashSet<u16>> = [(1, [2].into())].into();
+        assert_eq!(a.pmeet(&b).unwrap([&a, &b]), expected);
+        assert_eq!(b.pmeet(&a).unwrap([&b, &a]), expected);
+
+        //Identity with the smaller or the larger argument
+        let subset: HashMap<u8, HashSet<u16>> = [(1, [1, 2].into())].into();
+        assert_eq!(subset.pmeet(&a), AlgebraicResult::Identity(SELF_IDENT));
+        assert_eq!(a.pmeet(&subset), AlgebraicResult::Identity(COUNTER_IDENT));
+        assert_eq!(a.pmeet(&a), AlgebraicResult::Identity(SELF_IDENT | COUNTER_IDENT));
     }
 }
 //GOAT, do an impl of SetLattice for Vec as an indexed set
