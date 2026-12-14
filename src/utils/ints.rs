@@ -76,18 +76,26 @@ pub fn indices_to_weave<const NUM_SIZE: usize, R: PathInteger<NUM_SIZE>>(xs: &[u
     // let steps = xs.into_iter().map(|x| (NUM_SIZE*8 - (x.leading_zeros() as usize)).div_ceil(8).max(1)).max().unwrap_or(0);
     for c in (0..NUM_SIZE).rev() {
         for i in 0..xs.len() {
-            weave.push((xs[i] >> c*8) as u8)
+            //A `usize` has no bytes above its own width, so those positions in a wider `R` are zero.
+            // Shifting by the full bit width or more is an overflow, not zero
+            let byte = if c < size_of::<usize>() { (xs[i] >> c*8) as u8 } else { 0 };
+            weave.push(byte)
         }
     }
 }
 
 /// Decodes a weave path.
 /// Requires `xs` to be zeroed.
+///
+/// Panics if `weave` isn't a whole number of bytes for each integer in `xs`, or holds more than
+/// `NUM_SIZE` bytes for each.
 pub fn weave_to_indices<const NUM_SIZE: usize, R: PathInteger<NUM_SIZE>>(weave: &[u8], xs: &mut [R]) {
     let n = xs.len();
     if n == 0 { return; }
     assert_eq!(weave.len() % n, 0);
     let steps = weave.len()/n;
+    //More bytes than `R` holds would be shifted out of range, the same as in `bob_to_indices`
+    assert!(steps <= NUM_SIZE, "weave_to_indices: {steps} bytes per integer don't fit in {NUM_SIZE}");
     for c in (0..steps).rev() {
         for i in 0..xs.len() {
             unsafe { xs[i] |= R::from_u8(weave[n*c+i]).unwrap_unchecked() << (8*steps - (c+1)*8); }
@@ -432,5 +440,54 @@ mod test {
         println!("bob {:?}", bob.iter().map(|x| format!("{:b}", x)).collect::<Vec<_>>());
         // bob ["1", "10", "11", "110", "10", "100", "100", "100", "101", "100", "1", "1"]
         assert_eq!(is, is_);
+    }
+
+    /// A `u128` weave has 16 bytes per integer.  The source integers are `usize`s, so the upper
+    /// bytes are zero, and the weave decodes to the same numbers
+    #[test]
+    fn weave_u128_upper_bytes_are_zero() {
+        let mut weave = vec![];
+        indices_to_weave::<16, u128>(&[0x0102usize], &mut weave);
+        let mut expected = vec![0u8; 14];
+        expected.extend([1, 2]);
+        assert_eq!(weave, expected);
+
+        let is = [usize::MAX, 0, 0x0102_0304_0506_0708];
+        let mut weave = vec![];
+        indices_to_weave::<16, u128>(&is, &mut weave);
+        assert_eq!(weave.len(), 16 * is.len());
+        assert!(weave[..8 * is.len()].iter().all(|byte| *byte == 0));
+        let mut decoded = [0u128; 3];
+        weave_to_indices(&weave, &mut decoded);
+        assert_eq!(decoded, is.map(|i| i as u128));
+    }
+
+    /// Every integer type round-trips through a weave
+    #[test]
+    fn weave_round_trip_all_widths() {
+        fn round_trip<const NUM_SIZE: usize, R: PathInteger<NUM_SIZE>>(is: &[usize]) {
+            let mut weave = vec![];
+            indices_to_weave::<NUM_SIZE, R>(is, &mut weave);
+            assert_eq!(weave.len(), NUM_SIZE * is.len());
+            let mut decoded = vec![R::zero(); is.len()];
+            weave_to_indices(&weave, &mut decoded);
+            let expected: Vec<R> = is.iter().map(|i| R::from_usize(*i).unwrap()).collect();
+            assert_eq!(decoded, expected);
+        }
+        round_trip::<1, u8>(&[0, 7, 255]);
+        round_trip::<2, u16>(&[0, 7, 0x0102, 0xffff]);
+        round_trip::<4, u32>(&[0, 7, 0x0102_0304, 0xffff_ffff]);
+        round_trip::<8, u64>(&[0, 7, 0x0102_0304_0506_0708, usize::MAX]);
+        round_trip::<8, usize>(&[0, 7, 0x0102_0304_0506_0708, usize::MAX]);
+        round_trip::<16, u128>(&[0, 7, 0x0102_0304_0506_0708, usize::MAX]);
+    }
+
+    /// A weave with more bytes for each integer than the integer type holds is rejected, as
+    /// `bob_to_indices` rejects a "bits of byte" path that is too long
+    #[test]
+    #[should_panic(expected = "weave_to_indices")]
+    fn weave_to_indices_rejects_too_many_bytes() {
+        let mut xs = [0u8];
+        weave_to_indices::<1, u8>(&[1, 2], &mut xs);
     }
 }
