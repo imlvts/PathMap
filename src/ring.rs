@@ -177,6 +177,11 @@ impl<V> AlgebraicResult<V> {
     /// result for an operation on whole type arguments, from the results of separate operations on each field
     /// of the arguments.
     ///
+    /// The `self_idents` and `b_idents` closures return the field of the argument with the given index, or
+    /// `None` if that argument has no value for the field.  A field result of [AlgebraicResult::None] agrees
+    /// with exactly those arguments that had no value for the field to begin with, so a closure may be called
+    /// once for each argument named in the other field's identity mask.
+    ///
     /// NOTE: Take care when implementing the `meet` operation across heterogeneous items (e.g. abstracted sets),
     /// because one set may be a superset of the other.  simply merging the `AlgebraicResult`s from individual
     /// `meet` operations on the overlapping elements will lead to a false `Identity` result for one of the sets.
@@ -216,18 +221,37 @@ impl<V> AlgebraicResult<V> {
     pub fn merge<BV, U, MergeF, AIdent, BIdent>(self, b: AlgebraicResult<BV>, self_idents: AIdent, b_idents: BIdent, merge_f: MergeF) -> AlgebraicResult<U>
         where
         MergeF: FnOnce(Option<V>, Option<BV>) -> AlgebraicResult<U>,
-        AIdent: FnOnce(usize) -> Option<V>,
-        BIdent: FnOnce(usize) -> Option<BV>,
+        AIdent: FnMut(usize) -> Option<V>,
+        BIdent: FnMut(usize) -> Option<BV>,
     {
+        /// Returns the bits of `mask` naming the arguments for which `idents` returns `None`
+        #[inline]
+        fn none_args_mask<T, Ident: FnMut(usize) -> Option<T>>(mask: u64, idents: &mut Ident) -> u64 {
+            let mut none_mask = 0;
+            let mut remaining = mask;
+            while remaining > 0 {
+                let arg_idx = remaining.trailing_zeros();
+                if idents(arg_idx as usize).is_none() {
+                    none_mask |= 1 << arg_idx;
+                }
+                remaining &= remaining - 1;
+            }
+            none_mask
+        }
+        let (mut self_idents, mut b_idents) = (self_idents, b_idents);
         match self {
             Self::None => {
                 match b {
                     AlgebraicResult::None => AlgebraicResult::None,
                     AlgebraicResult::Element(b_v) => merge_f(None, Some(b_v)),
                     AlgebraicResult::Identity(b_mask) => {
-                        let self_ident = self_idents(0);
-                        if self_ident.is_none() {
-                            AlgebraicResult::Identity(b_mask)
+                        //The merged result has no `self` field and the `b` field of every arg in `b_mask`.  So it is
+                        // identical to an arg in `b_mask` only if that same arg has no `self` field.  Checking arg 0
+                        // regardless of `b_mask` is wrong for a meet, where one arg's missing field is enough to
+                        // annihilate the field result.
+                        let ident_mask = none_args_mask(b_mask, &mut self_idents);
+                        if ident_mask > 0 {
+                            AlgebraicResult::Identity(ident_mask)
                         } else {
                             let b_v = b_idents(b_mask.trailing_zeros() as usize);
                             merge_f(None, b_v)
@@ -238,9 +262,10 @@ impl<V> AlgebraicResult<V> {
             Self::Identity(self_mask) => {
                 match b {
                     AlgebraicResult::None => {
-                        let b_ident = b_idents(0);
-                        if b_ident.is_none() {
-                            AlgebraicResult::Identity(self_mask)
+                        //See the comment in the mirror-image case above
+                        let ident_mask = none_args_mask(self_mask, &mut b_idents);
+                        if ident_mask > 0 {
+                            AlgebraicResult::Identity(ident_mask)
                         } else {
                             let self_v = self_idents(self_mask.trailing_zeros() as usize);
                             merge_f(self_v, None)
@@ -1751,6 +1776,76 @@ mod tests {
         assert_eq!(meet_result.identity_mask().unwrap(), SELF_IDENT);
         let meet_result = b.pmeet(&meet);
         assert_eq!(meet_result.identity_mask().unwrap(), COUNTER_IDENT);
+    }
+
+    /// [AlgebraicResult::merge] of a pair's field results agrees with the result computed on the
+    /// whole pair, for every combination of present and absent fields
+    #[test]
+    fn algebraic_result_merge_matches_whole_pair() {
+        type Pair = (Option<bool>, Option<u64>);
+
+        fn check(op_name: &str, a: Pair, b: Pair, field0: AlgebraicResult<Option<bool>>, field1: AlgebraicResult<Option<u64>>, expected: Pair) {
+            let merged = field0.flatten().merge(field1.flatten(),
+                |which_arg| [a.0, b.0][which_arg],
+                |which_arg| [a.1, b.1][which_arg],
+                |field0, field1| AlgebraicResult::Element((field0, field1)));
+            let context = format!("{op_name}({a:?}, {b:?})");
+            match merged {
+                AlgebraicResult::None => assert_eq!(expected, (None, None), "{context}"),
+                AlgebraicResult::Element(pair) => assert_eq!(pair, expected, "{context}"),
+                AlgebraicResult::Identity(mask) => {
+                    assert!(mask > 0 && mask <= (SELF_IDENT | COUNTER_IDENT), "{context}");
+                    if mask & SELF_IDENT > 0 {
+                        assert_eq!(a, expected, "{context} claims to be self");
+                    }
+                    if mask & COUNTER_IDENT > 0 {
+                        assert_eq!(b, expected, "{context} claims to be other");
+                    }
+                }
+            }
+        }
+
+        let bools = [None, Some(false), Some(true)];
+        let ints = [None, Some(3u64), Some(5u64)];
+        for a0 in bools { for a1 in ints { for b0 in bools { for b1 in ints {
+            let (a, b): (Pair, Pair) = ((a0, a1), (b0, b1));
+            let (join0, join1) = (a0.pjoin(&b0), a1.pjoin(&b1));
+            let joined = (join0.clone().unwrap_or([a0, b0], None), join1.clone().unwrap_or([a1, b1], None));
+            check("join", a, b, join0, join1, joined);
+
+            let (meet0, meet1) = (a0.pmeet(&b0), a1.pmeet(&b1));
+            let met = (meet0.clone().unwrap_or([a0, b0], None), meet1.clone().unwrap_or([a1, b1], None));
+            check("meet", a, b, meet0, meet1, met);
+        }}}}
+    }
+
+    /// A meet annihilates a field that only one argument is missing.  The merged result is then
+    /// not that of the other argument, even if every other field's result is
+    #[test]
+    fn algebraic_result_merge_meet_with_field_absent_in_one_arg() {
+        let (a0, a1): (Option<bool>, Option<u64>) = (Some(true), None);
+        let (b0, b1): (Option<bool>, Option<u64>) = (Some(false), Some(5));
+        let field0 = a0.pmeet(&b0).flatten();
+        let field1 = a1.pmeet(&b1).flatten();
+        assert_eq!(field0, AlgebraicResult::Identity(COUNTER_IDENT));
+        assert_eq!(field1, AlgebraicResult::None);
+        let merged = field0.merge(field1, |i| [a0, b0][i], |i| [a1, b1][i], |x, y| AlgebraicResult::Element((x, y)));
+        assert_eq!(merged, AlgebraicResult::Element((Some(false), None)));
+
+        //Mirror image: the argument named by the identity is the one missing the other field
+        let field0 = b0.pmeet(&a0).flatten();
+        let field1 = b1.pmeet(&a1).flatten();
+        assert_eq!(field0, AlgebraicResult::Identity(SELF_IDENT));
+        let merged = field1.merge(field0, |i| [b1, a1][i], |i| [b0, a0][i], |x, y| AlgebraicResult::Element((x, y)));
+        assert_eq!(merged, AlgebraicResult::Element((None, Some(false))));
+
+        //The identity is kept, narrowed to the arguments that are missing the annihilated field
+        let (c0, c1): (Option<bool>, Option<u64>) = (Some(true), None);
+        let (d0, d1): (Option<bool>, Option<u64>) = (Some(true), Some(5));
+        let field0: AlgebraicResult<bool> = AlgebraicResult::Identity(SELF_IDENT | COUNTER_IDENT);
+        let field1 = c1.pmeet(&d1).flatten();
+        let merged = field0.merge(field1, |i| [c0, d0][i], |i| [c1, d1][i], |x, y| AlgebraicResult::Element((x, y)));
+        assert_eq!(merged, AlgebraicResult::Identity(SELF_IDENT));
     }
 }
 //GOAT, do an impl of SetLattice for Vec as an indexed set
