@@ -77,6 +77,8 @@ enum DrawCmd {
     Map(usize, u64),
     /// idx of a map arg with no root node (empty, or holding only a root value)
     EmptyMap(usize),
+    /// (idx of map arg, graph node the map is drawn as or `None` if it's drawn as its own node, *const V)
+    RootValue(usize, Option<u64>, *const ()),
 }
 
 struct DrawState {
@@ -188,6 +190,24 @@ fn viz_maps_mermaid<V: TrieValue + Debug + Hash, A: Allocator, W: Write>(btms: &
                     writeln!(out, "style v{value_address_str}{address_str} fill:black,stroke:none,color:transparent,font-size:0px")?;
                 } else {
                     writeln!(out, "v{value_address_str}{address_str}@{{ shape: rounded, label: \"{show_v}\" }}")?;
+                }
+            },
+            DrawCmd::RootValue(map_idx, map_graph_node, address) => {
+                if dc.hide_value_paths { continue }
+                //The root value hangs off whichever graph node stands for the map itself
+                let map_node = match map_graph_node {
+                    Some(graph_node_id) => format!("g{graph_node_id}"),
+                    None => format!("m{map_idx}"),
+                };
+                let value_node = format!("v{address:p}{map_node}");
+                let show_v = format!("{:?}", unsafe{ (address as *const V).as_ref().unwrap() });
+
+                writeln!(out, "{map_node} --> {value_node}")?;
+                if dc.minimize_values {
+                    writeln!(out, "{value_node}@{{ shape: circle, label: \".\"}}")?;
+                    writeln!(out, "style {value_node} fill:black,stroke:none,color:transparent,font-size:0px")?;
+                } else {
+                    writeln!(out, "{value_node}@{{ shape: rounded, label: \"{show_v}\" }}")?;
                 }
             },
         }
@@ -582,10 +602,18 @@ fn viz_zipper_logical<V : TrieValue + Debug + Hash, A: Allocator, Z: ZipperInfal
     let root_focus = z.get_focus();
     let Some(root_node) = root_focus.borrow() else {
         ds.cmds.push(DrawCmd::EmptyMap(ds.root));
+        if let Some(v) = z.val() {
+            ds.cmds.push(DrawCmd::RootValue(ds.root, None, (v as *const V).cast()));
+        }
         return
     };
     let root_node_id = hash_pair(root_node.shared_node_id(), &[]);
     ds.cmds.push(DrawCmd::Map(ds.root, root_node_id));
+
+    //The walk below begins with a step off the root, so it never comes by the root value
+    if let Some(v) = z.val() {
+        ds.cmds.push(DrawCmd::RootValue(ds.root, Some(root_node_id), (v as *const V).cast()));
+    }
 
     //We keep two separate stacks.  `trie_stack` is the physical nodes, and `graph_stack` is
     // the nodes that will get rendered.  This is necessary because the correspondence is
@@ -674,11 +702,15 @@ fn hash_pair(addr: u64, key: &[u8]) -> u64 {
 }
 
 fn viz_map_physical<V : TrieValue + Debug + Hash, A : Allocator>(map: &PathMap<V, A>, dc: &DrawConfig, ds: &mut DrawState) {
+    //The root value isn't in the root node, so drawing the nodes never comes by it
+    let root_val_cmd = map.root_val().map(|v| DrawCmd::RootValue(ds.root, None, (v as *const V).cast()));
     let Some(root_node) = map.root() else {
         ds.cmds.push(DrawCmd::EmptyMap(ds.root));
+        ds.cmds.extend(root_val_cmd);
         return
     };
     ds.cmds.push(DrawCmd::Map(ds.root, root_node.shared_node_id()));
+    ds.cmds.extend(root_val_cmd);
     update_node_hash(root_node, ds);
     viz_node_physical(root_node, dc, ds);
 }
@@ -1029,5 +1061,51 @@ mod test {
         let mut out_buf = Vec::new();
         viz_maps(&[body], &DrawConfig{ mode: VizMode::Ascii, ascii_path: true, hide_value_paths: false, minimize_values: false, logical: true, color: true }, &mut out_buf).unwrap();
         // println!("{}", String::from_utf8_lossy(&out_buf));
+    }
+
+    /// The Mermaid renderings draw a map's root value, hanging off the node that stands for the
+    /// map, in both the logical and the physical mode and whether or not the map has a root node
+    #[test]
+    fn mermaid_viz_draws_root_value() {
+        let mut with_trie = PathMap::<u64>::new();
+        with_trie.set_val_at([], 41);
+        with_trie.set_val_at(b"a", 42);
+        let mut root_val_only = PathMap::<u64>::new();
+        root_val_only.set_val_at([], 43);
+
+        for logical in [true, false] {
+            let render = |maps: &[PathMap<u64>], hide_value_paths: bool, minimize_values: bool| {
+                let dc = DrawConfig{ mode: VizMode::Mermaid, ascii_path: true, hide_value_paths, minimize_values, logical, color: false };
+                let mut out_buf = Vec::new();
+                viz_maps(maps, &dc, &mut out_buf).unwrap();
+                String::from_utf8(out_buf).unwrap()
+            };
+            let labels = |rendering: &str| rendering.matches("shape: rounded").count();
+
+            let rendering = render(&[with_trie.clone()], false, false);
+            assert!(rendering.contains("label: \"41\""), "logical={logical}\n{rendering}");
+            assert!(rendering.contains("label: \"42\""), "logical={logical}\n{rendering}");
+            assert_eq!(labels(&rendering), 2, "logical={logical}\n{rendering}");
+
+            //A map that holds nothing else has no root node to draw in the physical mode, so the value
+            // hangs off the map's own node
+            let rendering = render(&[root_val_only.clone()], false, false);
+            assert!(logical || rendering.contains("m0 --> v"), "logical={logical}\n{rendering}");
+            assert!(rendering.contains("label: \"43\""), "logical={logical}\n{rendering}");
+            assert_eq!(labels(&rendering), 1, "logical={logical}\n{rendering}");
+
+            //Each map's root value is drawn with its own map
+            let rendering = render(&[with_trie.clone(), root_val_only.clone(), PathMap::new()], false, false);
+            assert!(rendering.contains("label: \"41\"") && rendering.contains("label: \"43\""), "logical={logical}\n{rendering}");
+            assert!(logical || rendering.contains("m1 --> v"), "logical={logical}\n{rendering}");
+            assert_eq!(labels(&rendering), 3, "logical={logical}\n{rendering}");
+
+            //The value options apply to the root value as they do to the others
+            let rendering = render(&[with_trie.clone()], false, true);
+            assert_eq!(labels(&rendering), 0, "logical={logical}\n{rendering}");
+            assert_eq!(rendering.matches("fill:black").count(), 2, "logical={logical}\n{rendering}");
+            let rendering = render(&[with_trie.clone()], true, false);
+            assert_eq!(labels(&rendering), 0, "logical={logical}\n{rendering}");
+        }
     }
 }
