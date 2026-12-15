@@ -1112,7 +1112,7 @@ impl<V: Clone + Send + Sync, A: Allocator> LineListNode<V, A> {
         }
 
         //If the overlap is illegal, split the prefix
-        match merge_guts::<V, A, 0, 1>(overlap, key0, self, key1, self) {
+        match merge_guts::<V, A, 0, 1>(overlap, key0, self, key1, self, false) {
             AlgebraicResult::Element((shared_key, merged_payload)) => {
                 let mut new_node = Self::new_in(self.alloc.clone());
                 unsafe{ new_node.set_payload_owned::<0>(shared_key, merged_payload) };
@@ -1341,14 +1341,20 @@ fn try_merge<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: us
     //Are there are any common paths between the nodes?
     let overlap = find_prefix_overlap(a_key, b_key);
     if overlap > 0 {
-        merge_guts::<V, A, ASLOT, BSLOT>(overlap, a_key, a, b_key, b)
+        merge_guts::<V, A, ASLOT, BSLOT>(overlap, a_key, a, b_key, b, true)
     } else {
         AlgebraicResult::None //No overlap between keys
     }
 }
 
 /// The part of `try_merge` that we probably shouldn't inline
-fn merge_guts<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: usize, const BSLOT: usize>(mut overlap: usize, a_key: &'a[u8], a: &LineListNode<V, A>, b_key: &'a[u8], b: &LineListNode<V, A>) -> AlgebraicResult<(&'a[u8], ValOrChild<V, A>)> {
+///
+/// An `Identity` result names a slot that holds the same paths and values as the merged entry.
+/// With `same_contents_is_identity == false` this is only said of a slot whose key and payload
+/// are the merged entry's own, which is what a caller that rebuilds a node from the result needs.
+/// With `true` it is also said of a slot that holds them in another form: a value where the
+/// other slot has only a dangling path, or the same subtrie under a longer key.
+fn merge_guts<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: usize, const BSLOT: usize>(mut overlap: usize, a_key: &'a[u8], a: &LineListNode<V, A>, b_key: &'a[u8], b: &LineListNode<V, A>, same_contents_is_identity: bool) -> AlgebraicResult<(&'a[u8], ValOrChild<V, A>)> {
     debug_assert!(overlap > 0);
     let a_key_len = a_key.len();
     let b_key_len = b_key.len();
@@ -1386,10 +1392,18 @@ fn merge_guts<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: u
                 let b_val = unsafe{ b.val_in_slot::<BSLOT>() };
                 return a_val.pjoin(b_val).map(|new_val| (a_key, ValOrChild::Val(new_val)))
             },
+            //An empty child is only the dangling path, and the other node's value is at that same
+            // path, so the slot with the value is the result
             (true, false) if unsafe{ a.child_in_slot::<ASLOT>() }.is_empty() => {
+                if same_contents_is_identity {
+                    return AlgebraicResult::Identity(COUNTER_IDENT)
+                }
                 return AlgebraicResult::Element((a_key, b.clone_payload::<BSLOT>().unwrap()))
             },
             (false, true) if unsafe{ b.child_in_slot::<BSLOT>() }.is_empty() => {
+                if same_contents_is_identity {
+                    return AlgebraicResult::Identity(SELF_IDENT)
+                }
                 return AlgebraicResult::Element((a_key, a.clone_payload::<ASLOT>().unwrap()))
             },
             _ => {}
@@ -1407,9 +1421,18 @@ fn merge_guts<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: u
         let intermediate_node = TrieNodeODRc::new_in(intermediate_node, a.alloc.clone());
         return match b_child.pjoin(&intermediate_node) {
             AlgebraicResult::Element(joined) => AlgebraicResult::Element((&a_key[0..overlap], ValOrChild::Child(joined))),
-            //`b`'s child already held `a`'s payload, so `b`'s slot is the result
-            AlgebraicResult::Identity(mask) if mask & SELF_IDENT > 0 => AlgebraicResult::Identity(COUNTER_IDENT),
+            //`b`'s child already held `a`'s payload, so `b`'s slot is the result.  If `a`'s payload is
+            // also all that `b`'s child holds, `a`'s slot is the same subtrie under its longer key
+            AlgebraicResult::Identity(mask) if mask & SELF_IDENT > 0 => {
+                if same_contents_is_identity && mask & COUNTER_IDENT > 0 {
+                    AlgebraicResult::Identity(SELF_IDENT | COUNTER_IDENT)
+                } else {
+                    AlgebraicResult::Identity(COUNTER_IDENT)
+                }
+            },
             AlgebraicResult::Identity(_) if a.other_slot_has_value_at::<ASLOT>(b_key) && b_child.is_empty() => AlgebraicResult::None,
+            //`a`'s payload holds all of `b`'s child
+            AlgebraicResult::Identity(_) if same_contents_is_identity => AlgebraicResult::Identity(SELF_IDENT),
             AlgebraicResult::Identity(_) => AlgebraicResult::Element((&a_key[0..overlap], ValOrChild::Child(intermediate_node))),
             AlgebraicResult::None => unreachable!(), //`intermediate_node` is never empty
         }
@@ -1424,8 +1447,15 @@ fn merge_guts<'a, V: Clone + Lattice + Send + Sync, A: Allocator, const ASLOT: u
         return match a_child.pjoin(&intermediate_node) {
             AlgebraicResult::Element(joined) => AlgebraicResult::Element((&a_key[0..overlap], ValOrChild::Child(joined))),
             //Mirror of the case above: `a`'s slot is the result
-            AlgebraicResult::Identity(mask) if mask & SELF_IDENT > 0 => AlgebraicResult::Identity(SELF_IDENT),
+            AlgebraicResult::Identity(mask) if mask & SELF_IDENT > 0 => {
+                if same_contents_is_identity && mask & COUNTER_IDENT > 0 {
+                    AlgebraicResult::Identity(SELF_IDENT | COUNTER_IDENT)
+                } else {
+                    AlgebraicResult::Identity(SELF_IDENT)
+                }
+            },
             AlgebraicResult::Identity(_) if b.other_slot_has_value_at::<BSLOT>(a_key) && a_child.is_empty() => AlgebraicResult::None,
+            AlgebraicResult::Identity(_) if same_contents_is_identity => AlgebraicResult::Identity(COUNTER_IDENT),
             AlgebraicResult::Identity(_) => AlgebraicResult::Element((&a_key[0..overlap], ValOrChild::Child(intermediate_node))),
             AlgebraicResult::None => unreachable!(), //`intermediate_node` is never empty
         }
@@ -2982,7 +3012,7 @@ impl<V: Clone + Send + Sync, A: Allocator> TrieNode<V, A> for LineListNode<V, A>
         let new_key1 = &key1[chop_bytes-1..];
 
         let overlap = find_prefix_overlap(&key0[chop_bytes..], &key1[chop_bytes..]);
-        let merged_payload = match merge_guts::<V, A, 0, 1>(overlap+1, new_key0, &temp_node, new_key1, &temp_node) {
+        let merged_payload = match merge_guts::<V, A, 0, 1>(overlap+1, new_key0, &temp_node, new_key1, &temp_node, false) {
             AlgebraicResult::Element((_shared_key, merged_payload)) => merged_payload,
             AlgebraicResult::Identity(mask) => {
                 if mask & SELF_IDENT > 0 {

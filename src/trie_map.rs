@@ -1621,6 +1621,115 @@ mod tests {
         assert_eq!(a.join(&b).val_at([1u8, 0, 0, 0]), Some(&1));
         assert_eq!(b.join(&a).val_at([1u8, 0, 0, 0]), Some(&1));
     }
+
+    /// `join_into` reports `Identity` when the source adds nothing, also when the source holds
+    /// what the map has in another form: a dangling path where the map has a value, or the same
+    /// path under a node that was split
+    #[test]
+    fn map_join_into_identity_across_node_layouts() {
+        //A dangling path at a path that has a value in the map
+        let mut map = PathMap::<u64>::new();
+        map.set_val_at([1u8], 0);
+        let mut dangling = PathMap::<u64>::new();
+        dangling.create_path([1u8]);
+        for _ in 0..2 {
+            assert_eq!(map.join_into(dangling.clone()), AlgebraicStatus::Identity);
+        }
+        assert_eq!(map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![1u8], 0)]);
+
+        //The other way around the value is new
+        assert_eq!(dangling.join_into(map.clone()), AlgebraicStatus::Element);
+        assert_eq!(dangling.get_val_at([1u8]), Some(&0));
+        assert_eq!(dangling.join_into(map.clone()), AlgebraicStatus::Identity);
+
+        //A dangling path that the map's path runs through
+        let mut map = PathMap::<u64>::single(b"abcde", 0);
+        let mut dangling = PathMap::<u64>::new();
+        dangling.create_path(b"abc");
+        assert_eq!(map.join_into(dangling), AlgebraicStatus::Identity);
+        assert_eq!(map.val_count(), 1);
+
+        //Equal contents, where the source's node was split by a sibling that was then removed
+        let mut source = PathMap::<u64>::new();
+        source.set_val_at(b"abcde", 0);
+        source.set_val_at(b"abcxe", 9);
+        source.remove(b"abcxe");
+        let mut map = PathMap::<u64>::single(b"abcde", 0);
+        assert_eq!(map.join_into(source.clone()), AlgebraicStatus::Identity);
+        assert_eq!(source.join_into(map.clone()), AlgebraicStatus::Identity);
+        assert_eq!(map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(b"abcde".to_vec(), 0)]);
+
+        //The same split, where one side has more below it
+        let mut more = source.clone();
+        more.set_val_at(b"abcx", 1);
+        assert_eq!(map.clone().join_into(more.clone()), AlgebraicStatus::Element);
+        assert_eq!(more.join_into(map.clone()), AlgebraicStatus::Identity);
+        assert_eq!(more.val_count(), 2);
+    }
+
+    /// Random small maps with dangling paths: `join_into` makes the union, says `Identity` only
+    /// when no path or value was added, and says it by the second call with the same source
+    #[test]
+    fn map_join_into_status_randomized() {
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+        use std::collections::BTreeMap;
+
+        /// Every path of the map, dangling ones too, with its value
+        fn snapshot(map: &PathMap<u64>) -> BTreeMap<Vec<u8>, Option<u64>> {
+            let mut rz = map.read_zipper();
+            let mut paths = BTreeMap::new();
+            while rz.to_next_step() {
+                paths.insert(rz.path().to_vec(), rz.val().copied());
+            }
+            paths
+        }
+        fn random_map(rng: &mut StdRng, alphabet: u8, max_len: usize) -> PathMap<u64> {
+            let mut map = PathMap::<u64>::new();
+            for _ in 0..rng.random_range(0..6) {
+                let len = rng.random_range(1..=max_len);
+                let path: Vec<u8> = (0..len).map(|_| rng.random_range(0..alphabet)).collect();
+                match rng.random_range(0..5) {
+                    0 => { map.create_path(&path); },
+                    1 => { map.set_val_at(&path, 0); map.remove(&path); },
+                    _ => { map.set_val_at(&path, 0); },
+                }
+            }
+            map
+        }
+
+        let mut rng = StdRng::seed_from_u64(34);
+        #[cfg(miri)]
+        const ROUNDS: usize = 50;
+        #[cfg(not(miri))]
+        const ROUNDS: usize = 20000;
+        let mut identity_cnt = 0;
+        for round in 0..ROUNDS {
+            let (alphabet, max_len) = [(2, 3), (2, 6), (3, 4), (5, 2), (2, 10)][round % 5];
+            let map = random_map(&mut rng, alphabet, max_len);
+            let source = random_map(&mut rng, alphabet, max_len);
+            let before = snapshot(&map);
+            let mut expected = before.clone();
+            for (path, val) in snapshot(&source) {
+                let slot = expected.entry(path).or_insert(None);
+                *slot = slot.or(val);
+            }
+
+            let mut joined = map.clone();
+            let status = joined.join_into(source.clone());
+            assert_eq!(snapshot(&joined), expected, "round {round}");
+            match status {
+                AlgebraicStatus::Element => {},
+                AlgebraicStatus::Identity => assert_eq!(expected, before, "round {round}"),
+                AlgebraicStatus::None => assert!(expected.is_empty(), "round {round}"),
+            }
+            if !expected.is_empty() {
+                assert_eq!(joined.join_into(source), AlgebraicStatus::Identity, "round {round}");
+                assert_eq!(snapshot(&joined), expected, "round {round}");
+                identity_cnt += 1;
+            }
+        }
+        assert!(identity_cnt > ROUNDS / 2);
+    }
 }
 
 //GOAT, Consider refactor of zipper traits.  `WriteZipper` -> `PathWriter`.  Zipper is split into the zipper

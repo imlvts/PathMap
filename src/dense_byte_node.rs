@@ -153,6 +153,8 @@ impl<V: Clone + Send + Sync, A: Allocator, Cf: CoFree<V=V, A=A>> ByteNode<Cf, A>
                     AlgebraicStatus::None => AlgebraicStatus::Identity,
                     status => status,
                 },
+                //An empty node is only the dangling path, and the cofree is at that path already
+                None if node.is_empty() => AlgebraicStatus::Identity,
                 None => {
                     cf.set_rec(node);
                     AlgebraicStatus::Element
@@ -1979,11 +1981,12 @@ impl<V: Clone + Send + Sync + Lattice, A: Allocator, Cf: CoFree<V=V, A=A>, Other
                 None => AlgebraicStatus::Identity,
             },
             None => match other_rec {
-                Some(_) => {
-                    self.set_rec_option(other_rec);
+                //An empty node is only the dangling path, and this cofree is at that path already
+                Some(other_rec) if !other_rec.is_empty() => {
+                    self.set_rec(other_rec);
                     AlgebraicStatus::Element
                 },
-                None => AlgebraicStatus::None
+                _ => AlgebraicStatus::None
             }
         };
         let val_status = match self.val_mut() {
