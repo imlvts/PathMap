@@ -98,6 +98,8 @@ pub fn weave_to_indices<const NUM_SIZE: usize, R: PathInteger<NUM_SIZE>>(weave: 
 /// Creates a map that represents an encoded integer range specified by `start`, `stop`, and `step`,
 /// with copies of the provided `value` at every path
 ///
+/// The range is `start`, `start + step`, ... below `stop`, and the map is empty if `start >= stop`.
+///
 /// Panics if `step` is zero, like [`Iterator::step_by`].
 pub fn gen_int_range<V, const NUM_SIZE: usize, R>(start: R, stop: R, step: R, value: V) -> PathMap<V>
 where
@@ -117,6 +119,10 @@ R: PathInteger<NUM_SIZE>,
 {
     //Without this the u8 loop below never ends, and the wider types divide by zero
     assert!(!step.is_zero(), "gen_int_range: step must be non-zero");
+    //An empty range, like `start..stop`.  The levels below take `start < stop` for granted
+    if start >= stop {
+        return PathMap::<V, A>::new_in(alloc)
+    }
     //Special case for u8s
     if NUM_SIZE == 1 {
         let mut map = PathMap::<V, A>::new_in(alloc);
@@ -432,5 +438,23 @@ mod test {
         println!("bob {:?}", bob.iter().map(|x| format!("{:b}", x)).collect::<Vec<_>>());
         // bob ["1", "10", "11", "110", "10", "100", "100", "100", "101", "100", "1", "1"]
         assert_eq!(is, is_);
+    }
+
+    /// A range with `start >= stop` is empty, for every integer width
+    #[test]
+    fn int_range_generator_empty_range() {
+        assert!(gen_int_range::<(), 1, u8>(5, 5, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 1, u8>(7, 5, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 2, u16>(5, 5, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 2, u16>(7, 5, 3, ()).is_empty());
+        assert!(gen_int_range::<(), 2, u16>(0x1234, 0x0234, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 4, u32>(0, 0, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 4, u32>(u32::MAX, 0, 1, ()).is_empty());
+        assert!(gen_int_range::<(), 8, u64>(1 << 40, 1 << 40, 1 << 20, ()).is_empty());
+        assert!(gen_int_range::<(), 16, u128>(1 << 100, 1 << 90, 1, ()).is_empty());
+
+        //One step short of empty
+        let map = gen_int_range::<(), 2, u16>(0x01ff, 0x0200, 1, ());
+        assert_eq!(map.iter().map(|(path, _)| path).collect::<Vec<_>>(), vec![vec![0x01, 0xff]]);
     }
 }
