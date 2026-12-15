@@ -271,6 +271,9 @@ pub trait ZipperWriting<V: Clone + Send + Sync, A: Allocator = GlobalAlloc>: Wri
     /// This operation does not inspect the destination's existing contents. Consequently, it never
     /// returns [AlgebraicStatus::Identity]: it returns `Element` for a nonempty intersection and
     /// `None` for an empty one.
+    ///
+    /// An intersection without any value is empty, also when the sources share dangling paths, and
+    /// an empty intersection only clears the subtrie below the focus: it doesn't create the focus.
     fn meet_2<'z, ZA: ZipperInfallibleSubtries<V, A>, ZB: ZipperInfallibleSubtries<V, A>>(&mut self, rz_a: &ZA, rz_b: &ZB) -> AlgebraicStatus where V: Lattice;
 
     /// Subtracts the subtrie downstream of the focus of `read_zipper` from the subtrie below the `self` zipper's
@@ -2261,50 +2264,31 @@ impl <'a, 'path, V: Clone + Send + Sync + Unpin, A: Allocator + 'a> WriteZipperC
     /// See [WriteZipper::meet_2]
     pub fn meet_2<ZA: ZipperInfallibleSubtries<V, A>, ZB: ZipperInfallibleSubtries<V, A>>(&mut self, rz_a: &ZA, rz_b: &ZB) -> AlgebraicStatus where V: Lattice {
         let a_focus = rz_a.get_focus();
-        let a = match a_focus.try_as_tagged() {
-            Some(src) => src,
-            None => {
-                self.graft_internal(None);
-                return AlgebraicStatus::None
-            }
-        };
         let b_focus = rz_b.get_focus();
-        let b = match b_focus.try_as_tagged() {
-            Some(src) => src,
-            None => {
-                self.graft_internal(None);
-                return AlgebraicStatus::None
-            }
+        let intersection = match (a_focus.try_as_tagged(), b_focus.try_as_tagged()) {
+            (Some(a), Some(b)) => match a.pmeet_dyn(b) {
+                AlgebraicResult::Element(intersection) => Some(intersection),
+                AlgebraicResult::None => None,
+                AlgebraicResult::Identity(mask) => {
+                    if mask & SELF_IDENT > 0 {
+                        a_focus.into_option()
+                    } else {
+                        debug_assert_eq!(mask, COUNTER_IDENT); //It's gotta be a or b
+                        b_focus.into_option()
+                    }
+                },
+            },
+            _ => None,
         };
-        match a.pmeet_dyn(b) {
-            AlgebraicResult::Element(intersection) => {
-                self.graft_internal(Some(intersection));
-                AlgebraicStatus::Element
-            },
-            AlgebraicResult::None => {
-                self.graft_internal(None);
-                AlgebraicStatus::None
-            },
-            AlgebraicResult::Identity(mask) => {
-                let src = if mask & SELF_IDENT > 0 {
-                    a_focus.into_option()
-                } else {
-                    debug_assert_eq!(mask, COUNTER_IDENT); //It's gotta be a or b
-                    b_focus.into_option()
-                };
-                match src {
-                    Some(node) => {
-                        self.graft_internal(Some(node));
-                        AlgebraicStatus::Element
-                    }
-                    None => {
-                        //An empty result subtrie means clear the destination
-                        self.graft_internal(None);
-                        AlgebraicStatus::None
-                    }
-                }
-            },
-        }
+        //Only values make an intersection.  Paths that are dangling in the sources may come through
+        // the meet, and a result of nothing else is empty: grafting it would create the focus
+        let intersection = intersection.filter(|node| {
+            PathMap::new_with_root_in(Some(node.clone()), None, self.alloc.clone()).read_zipper().to_next_val()
+        });
+        //An empty result subtrie means clear the destination
+        let status = if intersection.is_some() { AlgebraicStatus::Element } else { AlgebraicStatus::None };
+        self.graft_internal(intersection);
+        status
     }
     /// See [ZipperWriting::subtract_into]
     pub fn subtract_into<Z: ZipperInfallibleSubtries<V, A>>(&mut self, read_zipper: &Z, prune: bool) -> AlgebraicStatus where V: DistributiveLattice {
@@ -8608,5 +8592,65 @@ mod tests {
         assert!(!changed);
         assert_eq!(map.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![1], 1), (vec![2], 2)]);
     }
-}
 
+    /// `meet_2` of sources that share only dangling paths: the intersection holds no value, so it
+    /// is empty.  It reports `None`, clears what was below the focus, and doesn't create the focus
+    #[test]
+    fn write_zipper_meet_2_of_dangling_only_sources() {
+        fn paths(map: &PathMap<u64>) -> Vec<Vec<u8>> {
+            let mut rz = map.read_zipper();
+            let mut paths = vec![];
+            while rz.to_next_step() {
+                paths.push(rz.path().to_vec());
+            }
+            paths
+        }
+        let mut dangling = PathMap::<u64>::new();
+        dangling.create_path(&[1u8, 0]);
+        let mut valued = PathMap::<u64>::new();
+        valued.set_val_at(&[1u8, 0], 3);
+        let mut below = PathMap::<u64>::new();
+        below.set_val_at(&[1u8, 0, 5], 3);
+
+        for (label, a, b) in [
+            ("the same dangling path", &dangling, &dangling.clone()),
+            ("one source twice", &dangling, &dangling),
+            ("dangling and a value there", &dangling, &valued),
+            ("a value and dangling there", &valued, &dangling),
+            ("dangling and a value below", &dangling, &below),
+            ("a value below and dangling", &below, &dangling),
+        ] {
+            //At a focus that doesn't exist
+            let mut dst = PathMap::<u64>::new();
+            dst.set_val_at(&[7u8], 1);
+            let mut wz = dst.write_zipper_at_path(&[0u8]);
+            assert_eq!(wz.meet_2(&a.read_zipper(), &b.read_zipper()), AlgebraicStatus::None, "{label}");
+            assert!(!wz.path_exists(), "{label}");
+            drop(wz);
+            assert_eq!(paths(&dst), vec![vec![7u8]], "{label}");
+
+            //At a focus with a value and a subtrie.  The subtrie goes, the value isn't part of it
+            let mut dst = PathMap::<u64>::new();
+            dst.set_val_at(&[0u8], 1);
+            dst.set_val_at(&[0u8, 1, 0], 2);
+            let mut wz = dst.write_zipper_at_path(&[0u8]);
+            assert_eq!(wz.meet_2(&a.read_zipper(), &b.read_zipper()), AlgebraicStatus::None, "{label}");
+            assert_eq!(wz.child_count(), 0, "{label}");
+            drop(wz);
+            assert_eq!(paths(&dst), vec![vec![0u8]], "{label}");
+            assert_eq!(dst.get_val_at(&[0u8]), Some(&1), "{label}");
+        }
+
+        //An intersection with a value is grafted as before
+        let mut a = valued.clone();
+        a.create_path(&[2u8, 2]);
+        a.set_val_at(&[4u8], 4);
+        let mut b = valued.clone();
+        b.create_path(&[2u8, 2]);
+        let mut dst = PathMap::<u64>::new();
+        let mut wz = dst.write_zipper_at_path(&[0u8]);
+        assert_eq!(wz.meet_2(&a.read_zipper(), &b.read_zipper()), AlgebraicStatus::Element);
+        drop(wz);
+        assert_eq!(dst.iter().map(|(k, v)| (k, *v)).collect::<Vec<_>>(), vec![(vec![0u8, 1, 0], 3)]);
+    }
+}
