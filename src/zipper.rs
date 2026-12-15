@@ -2936,6 +2936,10 @@ pub(crate) mod read_zipper_core {
         }
         fn to_next_k_path_observed<Obs: PathObserver>(&mut self, k: usize, obs: &mut Obs) -> bool {
             timed_span!(ToNextKPath, COUNTERS);
+            //The focus is the only location zero steps below itself, so there is no next one
+            if k == 0 {
+                return false;
+            }
             let path_len = self.path_len();
             let base_idx = if path_len < k {
                 return k_path_depth_exceeded(self, path_len, obs)
@@ -5543,6 +5547,31 @@ pub(crate) mod zipper_iteration_tests {
         assert_eq!(zipper.path(), b"a");
         assert!(!zipper.descend_first_k_path(0));
         assert_eq!(zipper.path(), b"a");
+
+        //The focus is the only location zero steps below itself, so there is no next one either,
+        // and asking for it leaves the zipper as it was.  At a leaf
+        assert!(!zipper.to_next_k_path(0));
+        assert_eq!(zipper.path(), b"a");
+        assert!(zipper.path_exists());
+        assert_eq!(zipper.child_count(), 0);
+        assert_eq!(zipper.to_next_sibling_byte(), Some(b'b'));
+
+        //And at a branch
+        zipper.reset();
+        assert!(!zipper.to_next_k_path(0));
+        assert_eq!(zipper.path(), b"");
+        assert_eq!(zipper.child_mask(), ByteMask::from_iter([b'a', b'b']));
+        assert_eq!(zipper.descend_first_byte(), Some(b'a'));
+        assert_eq!(zipper.path(), b"a");
+        assert!(zipper.descend_first_k_path(1) == false);
+        assert!(zipper.ascend_byte());
+        assert!(!zipper.to_next_k_path(0));
+        assert!(zipper.descend_first_k_path(1));
+        assert_eq!(zipper.path(), b"a");
+        assert!(zipper.to_next_k_path(1));
+        assert_eq!(zipper.path(), b"b");
+        assert!(!zipper.to_next_k_path(1));
+        assert_eq!(zipper.path(), b"");
     }
 
     /// A k-path walk must stop at an empty root or leaf without stepping to a sibling.
